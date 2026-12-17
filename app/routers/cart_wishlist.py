@@ -2,6 +2,7 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.database import get_async_db
 from app.dependencies import get_current_user
@@ -18,13 +19,17 @@ router = APIRouter(tags=["Cart & Wishlist"])
 
 
 async def _get_or_create_cart(db: AsyncSession, user_id: int) -> Cart:
-    result = await db.execute(select(Cart).where(Cart.user_id == user_id))
+    result = await db.execute(
+        select(Cart)
+        .options(selectinload(Cart.items))
+        .where(Cart.user_id == user_id)
+    )
     cart = result.scalar_one_or_none()
     if not cart:
         cart = Cart(user_id=user_id)
         db.add(cart)
         await db.commit()
-        await db.refresh(cart)
+        await db.refresh(cart, attribute_names=["items"])
     return cart
 
 
@@ -144,8 +149,8 @@ async def remove_from_wishlist(
             Wishlist.product_id == product_id,
         )
     )
-    entry = result.scalar_one_or_none()
-    if not entry:
+    wishlist_item = result.scalar_one_or_none()
+    if not wishlist_item:
         raise HTTPException(status_code=404, detail="Wishlist item not found")
-    await db.delete(entry)
+    await db.delete(wishlist_item)
     await db.commit()
