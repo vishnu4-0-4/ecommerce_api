@@ -1,13 +1,15 @@
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.models import Cart, CartItem, ProductVariant, Wishlist, Product
+from app.database import get_async_db
+from app.dependencies import get_current_user
+from app.models import Cart, CartItem, Product, ProductVariant, User, Wishlist
 from app.schemas import (
-    CartResponse,
     CartItemCreate,
     CartItemResponse,
+    CartResponse,
     WishlistCreate,
     WishlistResponse,
 )
@@ -15,93 +17,135 @@ from app.schemas import (
 router = APIRouter(tags=["Cart & Wishlist"])
 
 
-def _get_or_create_cart(db: Session, user_id: int) -> Cart:
-    cart = db.query(Cart).filter(Cart.user_id == user_id).first()
+async def _get_or_create_cart(db: AsyncSession, user_id: int) -> Cart:
+    result = await db.execute(select(Cart).where(Cart.user_id == user_id))
+    cart = result.scalar_one_or_none()
     if not cart:
         cart = Cart(user_id=user_id)
         db.add(cart)
-        db.commit()
-        db.refresh(cart)
+        await db.commit()
+        await db.refresh(cart)
     return cart
 
 
-@router.get("/users/{user_id}/cart", response_model=CartResponse)
-def get_cart(user_id: int, db: Session = Depends(get_db)):
-    # TODO: replace user_id path param with current_user.user_id after adding auth
-    return _get_or_create_cart(db, user_id)
+@router.get("/cart", response_model=CartResponse)
+async def get_my_cart(
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    return await _get_or_create_cart(db, current_user.user_id)
 
 
-@router.post("/users/{user_id}/cart/items", response_model=CartItemResponse, status_code=status.HTTP_201_CREATED)
-def upsert_cart_item(user_id: int, payload: CartItemCreate, db: Session = Depends(get_db)):
-    variant = db.query(ProductVariant).filter(ProductVariant.variant_id == payload.variant_id).first()
+@router.post("/cart/items", response_model=CartItemResponse, status_code=status.HTTP_201_CREATED)
+async def upsert_cart_item(
+    payload: CartItemCreate,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    var_res = await db.execute(
+        select(ProductVariant).where(ProductVariant.variant_id == payload.variant_id)
+    )
+    variant = var_res.scalar_one_or_none()
     if not variant or not variant.is_active:
         raise HTTPException(status_code=404, detail="Active product variant not found")
     if variant.stock < payload.quantity:
         raise HTTPException(status_code=400, detail="Insufficient variant stock")
 
-    cart = _get_or_create_cart(db, user_id)
-    item = (
-        db.query(CartItem)
-        .filter(CartItem.cart_id == cart.cart_id, CartItem.variant_id == payload.variant_id)
-        .first()
+    cart = await _get_or_create_cart(db, current_user.user_id)
+    item_res = await db.execute(
+        select(CartItem).where(
+            CartItem.cart_id == cart.cart_id,
+            CartItem.variant_id == payload.variant_id,
+        )
     )
+    item = item_res.scalar_one_or_none()
     if item:
         item.quantity = payload.quantity
     else:
-        item = CartItem(cart_id=cart.cart_id, variant_id=payload.variant_id, quantity=payload.quantity)
+        item = CartItem(
+            cart_id=cart.cart_id,
+            variant_id=payload.variant_id,
+            quantity=payload.quantity,
+        )
         db.add(item)
 
-    db.commit()
-    db.refresh(item)
+    await db.commit()
+    await db.refresh(item)
     return item
 
 
-@router.delete("/users/{user_id}/cart/items/{variant_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_cart_item(user_id: int, variant_id: int, db: Session = Depends(get_db)):
-    cart = _get_or_create_cart(db, user_id)
-    item = (
-        db.query(CartItem)
-        .filter(CartItem.cart_id == cart.cart_id, CartItem.variant_id == variant_id)
-        .first()
+@router.delete("/cart/items/{variant_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_cart_item(
+    variant_id: int,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    cart = await _get_or_create_cart(db, current_user.user_id)
+    item_res = await db.execute(
+        select(CartItem).where(
+            CartItem.cart_id == cart.cart_id,
+            CartItem.variant_id == variant_id,
+        )
     )
+    item = item_res.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Item not in cart")
-    db.delete(item)
-    db.commit()
+    await db.delete(item)
+    await db.commit()
 
 
-@router.get("/users/{user_id}/wishlist", response_model=List[WishlistResponse])
-def get_wishlist(user_id: int, db: Session = Depends(get_db)):
-    return db.query(Wishlist).filter(Wishlist.user_id == user_id).all()
-
-
-@router.post("/users/{user_id}/wishlist", response_model=WishlistResponse, status_code=status.HTTP_201_CREATED)
-def add_to_wishlist(user_id: int, payload: WishlistCreate, db: Session = Depends(get_db)):
-    if not db.query(Product).filter(Product.product_id == payload.product_id).first():
-        raise HTTPException(status_code=404, detail="Product not found")
-    existing = (
-        db.query(Wishlist)
-        .filter(Wishlist.user_id == user_id, Wishlist.product_id == payload.product_id)
-        .first()
+@router.get("/wishlist", response_model=List[WishlistResponse])
+async def get_my_wishlist(
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    result = await db.execute(
+        select(Wishlist).where(Wishlist.user_id == current_user.user_id)
     )
+    return list(result.scalars().all())
+
+
+@router.post("/wishlist", response_model=WishlistResponse, status_code=status.HTTP_201_CREATED)
+async def add_to_wishlist(
+    payload: WishlistCreate,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    prod = await db.execute(select(Product).where(Product.product_id == payload.product_id))
+    if not prod.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    existing_res = await db.execute(
+        select(Wishlist).where(
+            Wishlist.user_id == current_user.user_id,
+            Wishlist.product_id == payload.product_id,
+        )
+    )
+    existing = existing_res.scalar_one_or_none()
     if existing:
         return existing
 
-    entry = Wishlist(user_id=user_id, product_id=payload.product_id)
+    entry = Wishlist(user_id=current_user.user_id, product_id=payload.product_id)
     db.add(entry)
-    db.commit()
-    db.refresh(entry)
+    await db.commit()
+    await db.refresh(entry)
     return entry
 
 
-@router.delete("/users/{user_id}/wishlist/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_from_wishlist(user_id: int, product_id: int, db: Session = Depends(get_db)):
-    entry = (
-        db.query(Wishlist)
-        .filter(Wishlist.user_id == user_id, Wishlist.product_id == product_id)
-        .first()
+@router.delete("/wishlist/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_from_wishlist(
+    product_id: int,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    result = await db.execute(
+        select(Wishlist).where(
+            Wishlist.user_id == current_user.user_id,
+            Wishlist.product_id == product_id,
+        )
     )
+    entry = result.scalar_one_or_none()
     if not entry:
         raise HTTPException(status_code=404, detail="Wishlist item not found")
-    db.delete(entry)
-    db.commit()
+    await db.delete(entry)
+    await db.commit()

@@ -1,18 +1,23 @@
 from decimal import Decimal
-from typing import List, Optional
+from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.models import Order, OrderItem, OrderStatusHistory, ProductVariant, Product, OrderStatus
-from app.schemas import OrderCreate, OrderStatusUpdate, OrderResponse
+from app.database import get_async_db
+from app.dependencies import get_current_user, require_admin
+from app.models import Order, OrderItem, OrderStatus, OrderStatusHistory, Product, ProductVariant, User
+from app.schemas import OrderCreate, OrderResponse, OrderStatusUpdate
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
 
 @router.post("/", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
-def create_order(user_id: int, payload: OrderCreate, db: Session = Depends(get_db)):
-    # TODO: pass user_id via query param for now; switch to current_user.user_id with auth
+async def create_order(
+    payload: OrderCreate,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
     if not payload.items:
         raise HTTPException(status_code=400, detail="Order must contain at least one item")
 
@@ -20,19 +25,22 @@ def create_order(user_id: int, payload: OrderCreate, db: Session = Depends(get_d
     order_items_to_create = []
 
     for item_in in payload.items:
-        variant = (
-            db.query(ProductVariant)
-            .filter(ProductVariant.variant_id == item_in.variant_id, ProductVariant.is_active.is_(True))
-            .first()
+        var_res = await db.execute(
+            select(ProductVariant).where(
+                ProductVariant.variant_id == item_in.variant_id,
+                ProductVariant.is_active.is_(True),
+            )
         )
+        variant = var_res.scalar_one_or_none()
         if not variant:
             raise HTTPException(status_code=404, detail=f"Variant {item_in.variant_id} not found")
         if variant.stock < item_in.quantity:
             raise HTTPException(status_code=400, detail=f"Insufficient stock for SKU {variant.sku}")
 
-        product = db.query(Product).filter(Product.product_id == variant.product_id).first()
-        line_total = variant.price * item_in.quantity
-        subtotal += line_total
+        prod_res = await db.execute(select(Product).where(Product.product_id == variant.product_id))
+        product = prod_res.scalar_one_or_none()
+
+        subtotal += variant.price * item_in.quantity
         variant.stock -= item_in.quantity
 
         order_items_to_create.append(
@@ -46,14 +54,13 @@ def create_order(user_id: int, payload: OrderCreate, db: Session = Depends(get_d
             )
         )
 
-    # TODO: validate coupon_code, usage limits, and calculate tax/shipping rules
     discount_amount = Decimal("0.00")
     shipping_fee = Decimal("0.00")
     tax = Decimal("0.00")
     total_amount = subtotal - discount_amount + shipping_fee + tax
 
     order = Order(
-        user_id=user_id,
+        user_id=current_user.user_id,
         subtotal=subtotal,
         discount_amount=discount_amount,
         shipping_fee=shipping_fee,
@@ -68,46 +75,55 @@ def create_order(user_id: int, payload: OrderCreate, db: Session = Depends(get_d
         ship_postal_code=payload.ship_postal_code,
         ship_country=payload.ship_country,
         items=order_items_to_create,
-        status_history=[
-            OrderStatusHistory(status=OrderStatus.placed, note="Order placed")
-        ],
+        status_history=[OrderStatusHistory(status=OrderStatus.placed, note="Order placed")],
     )
     db.add(order)
-    db.commit()
-    db.refresh(order)
+    await db.commit()
+    await db.refresh(order)
     return order
 
 
 @router.get("/", response_model=List[OrderResponse])
-def list_orders(user_id: Optional[int] = None, db: Session = Depends(get_db)):
-    query = db.query(Order)
-    if user_id is not None:
-        query = query.filter(Order.user_id == user_id)
-    return query.order_by(Order.created_at.desc()).all()
+async def list_my_orders(
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    stmt = select(Order).order_by(Order.created_at.desc())
+    if current_user.role != UserRole.admin:
+        stmt = stmt.where(Order.user_id == current_user.user_id)
+    result = await db.execute(stmt)
+    return list(result.scalars().all())
 
 
 @router.get("/{order_id}", response_model=OrderResponse)
-def get_order(order_id: int, db: Session = Depends(get_db)):
-    order = db.query(Order).filter(Order.order_id == order_id).first()
+async def get_order(
+    order_id: int,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_user),
+):
+    result = await db.execute(select(Order).where(Order.order_id == order_id))
+    order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if current_user.role != UserRole.admin and order.user_id != current_user.user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to view this order")
     return order
 
 
 @router.patch("/{order_id}/status", response_model=OrderResponse)
-def update_order_status(order_id: int, payload: OrderStatusUpdate, db: Session = Depends(get_db)):
-    # TODO: require_admin
-    order = db.query(Order).filter(Order.order_id == order_id).first()
+async def update_order_status(
+    order_id: int,
+    payload: OrderStatusUpdate,
+    db: AsyncSession = Depends(get_async_db),
+    _: User = Depends(require_admin),
+):
+    result = await db.execute(select(Order).where(Order.order_id == order_id))
+    order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
 
     order.order_status = payload.order_status
-    history = OrderStatusHistory(
-        order_id=order.order_id,
-        status=payload.order_status,
-        note=payload.note,
-    )
-    db.add(history)
-    db.commit()
-    db.refresh(order)
+    db.add(OrderStatusHistory(order_id=order.order_id, status=payload.order_status, note=payload.note))
+    await db.commit()
+    await db.refresh(order)
     return order

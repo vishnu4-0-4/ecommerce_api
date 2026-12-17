@@ -1,24 +1,38 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
-from app.database import Base, engine
+
 from app import models  # noqa: F401
+from app.database import Base, async_engine
 from app.routers import (
-    users,
-    products,
     cart_wishlist,
     coupons,
     orders,
     payments_shipping,
+    products,
     returns_refunds,
     reviews,
+    users,
 )
 
-Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="E-Commerce API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with async_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    await async_engine.dispose()
+
+
+app = FastAPI(title="E-Commerce API", version="0.2.0", lifespan=lifespan)
+
+
+@app.get("/", tags=["Root"])
+async def root():
+    return {"message": "E-Commerce API is running", "docs": "/docs"}
 
 
 @app.get("/health", tags=["Health"])
-def health_check():
+async def health_check():
     return {"status": "ok"}
 
 

@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from app.database import get_async_db
 
-from app.database import get_db
 from app.models import Payment, Shipment, Order
 from app.schemas import (
     PaymentCreate,
@@ -15,7 +15,7 @@ router = APIRouter(tags=["Payments & Shipping"])
 
 
 @router.post("/payments", response_model=PaymentResponse, status_code=status.HTTP_201_CREATED)
-def create_payment(payload: PaymentCreate, db: Session = Depends(get_db)):
+def create_payment(payload: PaymentCreate, db: Session = Depends(get_async_db)):
     if not db.query(Order).filter(Order.order_id == payload.order_id).first():
         raise HTTPException(status_code=404, detail="Order not found")
     payment = Payment(**payload.model_dump())
@@ -26,7 +26,7 @@ def create_payment(payload: PaymentCreate, db: Session = Depends(get_db)):
 
 
 @router.get("/payments/{payment_id}", response_model=PaymentResponse)
-def get_payment(payment_id: int, db: Session = Depends(get_db)):
+def get_payment(payment_id: int, db: Session = Depends(get_async_db)):
     payment = db.query(Payment).filter(Payment.payment_id == payment_id).first()
     if not payment:
         raise HTTPException(status_code=404, detail="Payment not found")
@@ -34,7 +34,7 @@ def get_payment(payment_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/shipments", response_model=ShipmentResponse, status_code=status.HTTP_201_CREATED)
-def create_shipment(payload: ShipmentCreate, db: Session = Depends(get_db)):
+def create_shipment(payload: ShipmentCreate, db: Session = Depends(get_async_db)):
     # TODO: require_admin
     if not db.query(Order).filter(Order.order_id == payload.order_id).first():
         raise HTTPException(status_code=404, detail="Order not found")
@@ -48,7 +48,7 @@ def create_shipment(payload: ShipmentCreate, db: Session = Depends(get_db)):
 
 
 @router.patch("/shipments/{shipment_id}", response_model=ShipmentResponse)
-def update_shipment(shipment_id: int, payload: ShipmentUpdate, db: Session = Depends(get_db)):
+def update_shipment(shipment_id: int, payload: ShipmentUpdate, db: Session = Depends(get_async_db)):
     # TODO: require_admin
     shipment = db.query(Shipment).filter(Shipment.shipment_id == shipment_id).first()
     if not shipment:
