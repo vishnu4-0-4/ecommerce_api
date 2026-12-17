@@ -15,7 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    func,
+    func
 )
 from sqlalchemy.orm import relationship
 

@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_async_db
 from app.dependencies import get_current_user, require_admin
-from app.models import Order, OrderItem, OrderStatus, OrderStatusHistory, Product, ProductVariant, User
+from app.models import Order, OrderItem, OrderStatus, OrderStatusHistory, Product, ProductVariant, UserRole,User
 from app.schemas import OrderCreate, OrderResponse, OrderStatusUpdate
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
